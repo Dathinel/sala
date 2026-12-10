@@ -14,6 +14,11 @@ public sealed partial class Sala
     private readonly Dictionary<string, Cuota> _cuotas = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Cuota> _cuotasPresencia = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Cuota> _cuotasReserva = new(StringComparer.Ordinal);
+    /// <summary>«sincronizar» por miembro: 2 por segundo con ráfaga de 5.</summary>
+    internal const double SyncMedio = 2, SyncRafaga = 5;
+    private readonly Dictionary<string, Cuota> _cuotasSync = new(StringComparer.Ordinal);
+    /// <summary>Miembros con una reposición en curso y, si pidieron otra mientras, desde qué seq repetirla.</summary>
+    private readonly Dictionary<string, long?> _reponiendo = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Recuerdo> _vistos = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (int N, long Bytes)> _enCola = new(StringComparer.Ordinal);
     private long _colaBytes;
@@ -30,25 +35,35 @@ public sealed partial class Sala
             case "sincronizar":
                 {
                     if (Limites.Entero(m, "epoca") is not { } suEpoca || Limites.Entero(m, "ultimoSeq") is not { } ultimo) return;
+                    // Cada reposición clona el historial: cuota propia. Sin expulsar (un invitado atrasado pide una vez
+                    // por cada orden con hueco, sin mala fe): lo que sobra se anota y el vigía le anuncia el seq.
+                    if (Admitir(_cuotasSync, de, SyncMedio, SyncRafaga) != Paso.Pasa)
+                    {
+                        lock (_cerrojo) _atrasados.Add(de);
+                        return;
+                    }
                     // Dos anfitriones (§5.6): manda la época mayor y, a igualdad, la clave menor.
                     string? suAnfitrion = Limites.Texto(m, "anfitrion");
                     if (!Limites.EsClave(suAnfitrion)) suAnfitrion = null;
                     if (suEpoca > Epoca || (suEpoca == Epoca && suAnfitrion is not null && suAnfitrion != Clave && string.CompareOrdinal(suAnfitrion, Clave) < 0))
                     {
-                        Superada?.Invoke(suEpoca, suAnfitrion ?? de);
+                        // La época la escribe quien manda: solo cuenta la de quien puede hospedar y se proclama a sí mismo.
+                        if (autor.Rol == Rol.Editar && (suAnfitrion is null || suAnfitrion == de)) Superada?.Invoke(suEpoca, de);
                         // Solo la bienvenida, sin reponer: con ella el invitado ve que esta sala quedó atrás.
                         _ = Task.Run(() => ReponerAsync(de, long.MaxValue));
                         return;
                     }
-                    if (Limites.Textos(m, "direcciones", Limites.MaxDirecciones) is { } dirs)
-                        lock (_cerrojo) _direccionesDe[de] = dirs;
-                    lock (_cerrojo) _atrasados.Remove(de);
-                    // Aparte del bucle de lectura: con la cola del invitado llena, reponer espera y reintenta.
-                    _ = Task.Run(async () =>
+                    bool lanzar;
+                    lock (_cerrojo)
                     {
-                        await ReponerAsync(de, ultimo).ConfigureAwait(false);
-                        await MandarPresenciasAsync(de).ConfigureAwait(false);
-                    });
+                        if (Limites.Textos(m, "direcciones", Limites.MaxDirecciones) is { } dirs) _direccionesDe[de] = dirs;
+                        _atrasados.Remove(de);
+                        // Una reposición en curso por miembro: las que llegan mientras se juntan en una repetición desde el seq más bajo.
+                        lanzar = !_reponiendo.TryGetValue(de, out long? otra);
+                        _reponiendo[de] = lanzar ? null : Math.Min(otra ?? long.MaxValue, ultimo);
+                    }
+                    // Aparte del bucle de lectura: con la cola del invitado llena, reponer espera y reintenta.
+                    if (lanzar) _ = Task.Run(() => ReponerEnTurnoAsync(de, ultimo));
                     // Con sus direcciones ya puede ser suplente: los demás tienen que saberlo.
                     await DifundirMiembrosAsync().ConfigureAwait(false);
                     break;
@@ -330,12 +345,45 @@ public sealed partial class Sala
         else await IntentarAsync(MandarAsync((JsonObject)r.DeepClone(), a, _fin.Token)).ConfigureAwait(false);
     }
 
+    /// <summary>La reposición de <paramref name="a"/> y, una tras otra, las que pidió mientras; al final, las presencias.</summary>
+    private async Task ReponerEnTurnoAsync(string a, long ultimoSeq)
+    {
+        try
+        {
+            while (true)
+            {
+                await ReponerAsync(a, ultimoSeq).ConfigureAwait(false);
+                lock (_cerrojo)
+                {
+                    if (!_reponiendo.TryGetValue(a, out long? otra) || otra is null)
+                    {
+                        _reponiendo.Remove(a);
+                        break;
+                    }
+                    _reponiendo[a] = null;
+                    ultimoSeq = otra.Value;
+                }
+            }
+        }
+        catch
+        {
+            lock (_cerrojo) _reponiendo.Remove(a);
+            throw;
+        }
+        await MandarPresenciasAsync(a).ConfigureAwait(false);
+    }
+
+    /// <summary>Reposiciones en marcha a la vez y el máximo visto (lo miran las pruebas).</summary>
+    private int _reponiendoAhora;
+    internal int MaxReponiendo;
+
     private async Task ReponerAsync(string a, long ultimoSeq)
     {
         List<JsonObject> faltan;
         JsonObject bienvenida;
         lock (_cerrojo)
         {
+            MaxReponiendo = Math.Max(MaxReponiendo, ++_reponiendoAhora);
             long masViejo = _historial.MasViejo ?? Seq + 1;
             // Un invitado que va por delante de esta sala (el anfitrión la reabrió sin su orden, o el suplente que la tomó
             // sabía menos): si no se le avisa, tira por repetidos los órdenes nuevos hasta alcanzar su seq viejo.
@@ -355,6 +403,10 @@ public sealed partial class Sala
         catch (Exception ex) when (ex is SalaException or OperationCanceledException)
         {
             // Se fue o no hubo sitio en 30 s: al volver pedirá otra vez.
+        }
+        finally
+        {
+            lock (_cerrojo) _reponiendoAhora--;
         }
     }
 
@@ -407,6 +459,8 @@ public sealed partial class Sala
         _cuotas.Remove(clave);
         _cuotasPresencia.Remove(clave);
         _cuotasReserva.Remove(clave);
+        _cuotasSync.Remove(clave);
+        _reponiendo.Remove(clave);
         _direccionesDe.Remove(clave);
         _presencias.Remove(clave);
     }
