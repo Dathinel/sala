@@ -242,4 +242,36 @@ public sealed class ConexionTests
         await ana.CambiarRolAsync(luis.Clave, Rol.Editar);
         await HastaQue(() => luis.Rol == Rol.Editar, que: "vuelve a editar");
     }
+
+    [Fact]
+    public async Task Un_anfitrion_que_reabre_la_sala_desde_cero_avisa_al_invitado_que_iba_por_delante()
+    {
+        string idAna = Identidad.Nueva(), idLuis = Identidad.Nueva();
+        OpcionesSala oAna = Opciones("Ana"), oLuis = Opciones("Luis");
+        string claveLuis;
+        {
+            await using Sala ana = await Sala.HospedarAsync(idAna, oAna, [], TodoVale);
+            ana.SolicitudRecibida += s => _ = ana.AceptarAsync(s.Clave, Rol.Editar);
+            await using Sala luis = await Sala.UnirseAsync(idLuis, oLuis, await ana.NuevoBilleteAsync(TimeSpan.FromMinutes(10)));
+            for (int i = 0; i < 20; i++) await luis.EnviarAsync(Json($$"""{"n":{{i}}}"""));
+            await HastaQue(() => luis.Seq == 20, que: "veinte en luis");
+            claveLuis = luis.Clave;
+        }
+
+        // El equipo de Ana se apagó y reabre la sala con sus anclados, sin saber por dónde iba: época 1, seq 0.
+        await using Sala otra = await Sala.HospedarAsync(idAna, oAna, [new Miembro(claveLuis, "Luis", Rol.Editar)], TodoVale);
+        TaskCompletionSource<long> desfasada = new();
+        ConcurrentQueue<long> ordenadas = new();
+        // Luis vuelve como anclado con lo que recordaba (época 1, seq 20), igual que su bucle de reconexión.
+        await using Sala vuelve = await Sala.UnirseAsync(idLuis, oLuis, anfitrion: otra.Clave, direcciones: otra.Direcciones, epoca: 1, ultimoSeq: 20,
+            suscribir: s => { s.Desfasada += d => desfasada.TrySetResult(d); s.Ordenada += o => ordenadas.Enqueue(o.Seq); });
+
+        // Sin el aviso quedaba «conectado» tirando por repetidos los órdenes 1 a 20 de la sala reabierta.
+        await desfasada.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        await vuelve.ConfirmarInstantaneaAsync(otra.Epoca, otra.Seq);
+        await otra.EnviarAsync(Json("""{"nueva":1}"""));
+        await HastaQue(() => !ordenadas.IsEmpty, que: "el orden nuevo llega a luis");
+        Assert.Equal([1L], ordenadas);
+        Assert.Equal(1, vuelve.Seq);
+    }
 }
