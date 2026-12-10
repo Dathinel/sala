@@ -52,6 +52,7 @@ public sealed partial class Sala
 
     private async Task EntrarAsync(string? billete, string? anfitrion, IEnumerable<string>? direcciones, CancellationToken ct, Action<string>? alEsperar = null)
     {
+        if (FalloAlEntrarParaPruebas?.Invoke() is { } fallo) throw fallo;
         JsonObject p = Base(_identidad, _opciones);
         p["alias"] = _opciones.Alias;
         if (billete is not null) p["billete"] = billete;
@@ -621,6 +622,9 @@ public sealed partial class Sala
 
     /// <summary>Para las pruebas: mata el proceso de red como si se hubiera caído.</summary>
     internal ValueTask CortarRedParaPruebasAsync() => _red.DisposeAsync();
+
+    /// <summary>Para las pruebas: el fallo con el que termina la próxima entrada (un corte a mitad del saludo), o nulo para entrar de verdad.</summary>
+    internal Func<SalaException?>? FalloAlEntrarParaPruebas { get; set; }
 
     /// <summary>SHA-256 de un archivo en 64 hexadecimales en minúscula.</summary>
     public static string HuellaDe(string ruta)

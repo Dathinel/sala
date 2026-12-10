@@ -178,4 +178,34 @@ public sealed class SalaTests
         await Task.Delay(500);
         Assert.Equal(0, anf.Seq);
     }
+
+    [Fact]
+    public async Task Un_expulsado_que_vuelve_con_otra_invitacion_no_entra_y_el_anfitrion_se_entera_una_vez()
+    {
+        await using Sala ana = await AnfitrionAsync();
+        string idLuis = Identidad.Nueva();
+        Sala luis = await Sala.UnirseAsync(idLuis, Opciones("Luis"), await ana.NuevoBilleteAsync(TimeSpan.FromMinutes(10)));
+        string clave = luis.Clave;
+        bool cerrada = false;
+        luis.Cerrada += _ => cerrada = true;
+        await ana.ExpulsarAsync(clave);
+        await HastaQue(() => cerrada, que: "luis fuera");
+        await luis.DisposeAsync();
+
+        ConcurrentQueue<Solicitud> solicitudes = new(), vetados = new();
+        ana.SolicitudRecibida += solicitudes.Enqueue;
+        ana.IntentoVetado += vetados.Enqueue;
+        for (int i = 0; i < 2; i++)
+        {
+            string billete = await ana.NuevoBilleteAsync(TimeSpan.FromMinutes(10));
+            SalaException e = await Assert.ThrowsAsync<SalaException>(() => Sala.UnirseAsync(idLuis, Opciones("Luis"), billete));
+            Assert.Equal("rechazado", e.Codigo);
+        }
+
+        await HastaQue(() => !vetados.IsEmpty, que: "el aviso del intento");
+        Solicitud intento = Assert.Single(vetados);
+        Assert.Equal(clave, intento.Clave);
+        Assert.Equal("Luis", intento.Alias);
+        Assert.Empty(solicitudes);
+    }
 }
