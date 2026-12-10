@@ -416,6 +416,35 @@ public sealed class HostilesTests
     }
 
     [Fact]
+    public async Task Una_inundacion_de_sincronizar_no_repone_a_la_vez_ni_llena_de_listas_a_los_demas()
+    {
+        await using Sala anf = await AnfitrionAsync();
+        await using Crudo otro = await Crudo.EntrarAsync(anf);
+        // Unos 2 MiB de historial: cada reposición desde 0 lo clona entero.
+        string relleno = new('x', 256 << 10);
+        for (int i = 0; i < 8; i++) await anf.EnviarAsync(Json($$"""{"n":{{i}},"relleno":"{{relleno}}"}"""));
+        await HastaQue(() => anf.Seq == 8, que: "el historial");
+        await using Crudo malo = await Crudo.EntrarAsync(anf);
+        await HastaQue(() => otro.Mensajes("miembros").Any(), que: "la lista con el segundo");
+        await Task.Delay(300);
+        int antes = otro.Mensajes("miembros").Count();
+
+        // 200 de golpe: por debajo de la ráfaga del transporte (400), cien veces el ritmo de la sala (2/s, ráfaga 5).
+        await Task.WhenAll(Enumerable.Range(0, 200).Select(_ => malo.MandarAsync(new JsonObject { ["type"] = "sincronizar", ["epoca"] = 1, ["ultimoSeq"] = 0 })));
+        await Task.Delay(3000);
+
+        Assert.Equal(1, anf.MaxReponiendo);
+        Assert.InRange(malo.Mensajes("bienvenida").Count(), 1, 20);
+        Assert.InRange(otro.Mensajes("miembros").Count() - antes, 0, 20);
+        // Por encima del ritmo no se le expulsa (un invitado atrasado pide de más sin mala fe): se le anuncia el seq.
+        Assert.False(malo.Cerrada);
+        await HastaQue(() => malo.Mensajes("seq").Any(), que: "el anuncio del seq");
+        // El anfitrión sigue ordenando lo de otro miembro.
+        await otro.MandarAsync(Carga(Guid.NewGuid(), 1));
+        await HastaQue(() => anf.Seq == 9, que: "la carga del otro");
+    }
+
+    [Fact]
     public async Task Al_anunciar_un_seq_que_no_tiene_el_invitado_pide_lo_que_le_falta()
     {
         int sincronizar = 0;
