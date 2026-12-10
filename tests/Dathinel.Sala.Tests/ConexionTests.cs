@@ -244,6 +244,59 @@ public sealed class ConexionTests
     }
 
     [Fact]
+    public async Task Un_corte_a_mitad_del_saludo_al_reconectar_se_reintenta_con_espera_y_no_cierra_la_sala()
+    {
+        await using Sala anf = await AnfitrionAsync();
+        await using Sala luis = await InvitadoAsync(anf, "Luis");
+        int cerrada = 0, reconectada = 0, cortes = 0;
+        luis.Cerrada += _ => Interlocked.Increment(ref cerrada);
+        luis.Reconectada += () => Interlocked.Increment(ref reconectada);
+        // Lo que dathinel-red contesta ahora a un corte sin adiós (motivo_de_cierre en sala.rs); antes era «rechazado»
+        // y el bucle lo tomaba por un no definitivo.
+        luis.FalloAlEntrarParaPruebas = () => Interlocked.Increment(ref cortes) <= 2
+            ? new SalaException("sin-conexion", "La conexión con el anfitrión se cortó durante el saludo.")
+            : null;
+
+        long inicio = Environment.TickCount64;
+        await luis.CortarRedParaPruebasAsync();
+        await HastaQue(() => Volatile.Read(ref cortes) >= 2, que: "dos saludos cortados");
+        Assert.Equal(0, Volatile.Read(ref cerrada));
+        Assert.Equal(FaseConexion.Desconectado, luis.Fase);
+        await HastaQue(() => Volatile.Read(ref reconectada) == 1, segundos: 30, que: "reconectada tras los cortes");
+
+        Assert.Equal(0, Volatile.Read(ref cerrada));
+        // Tres entradas y no más: entre intento e intento espera (1 s, 2 s…), no gira sin parar contra el anfitrión.
+        Assert.Equal(3, Volatile.Read(ref cortes));
+        Assert.True(Environment.TickCount64 - inicio >= 2500, "reintentó sin esperar entre intentos");
+        await luis.EnviarAsync(Json("""{"despues":1}"""));
+        await HastaQue(() => anf.Seq == 1 && luis.Seq == 1, que: "sigue el orden");
+    }
+
+    [Fact]
+    public async Task Una_expulsion_mientras_se_reconecta_sigue_cerrando_la_sala()
+    {
+        await using Sala anf = await AnfitrionAsync();
+        await using Sala luis = await InvitadoAsync(anf, "Luis");
+        TaskCompletionSource<string> cerrada = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        luis.Cerrada += m => cerrada.TrySetResult(m);
+        int fuera = 1, cortes = 0;
+        luis.FalloAlEntrarParaPruebas = () =>
+        {
+            Interlocked.Increment(ref cortes);
+            return Volatile.Read(ref fuera) == 1 ? new SalaException("sin-conexion", "La conexión con el anfitrión se cortó durante el saludo.") : null;
+        };
+
+        await luis.CortarRedParaPruebasAsync();
+        await HastaQue(() => Volatile.Read(ref cortes) >= 1, que: "luis reintentando");
+        await anf.ExpulsarAsync(luis.Clave);
+        Assert.False(cerrada.Task.IsCompleted);
+        // La red vuelve: el intento siguiente llega de verdad al anfitrión, que contesta «rechazado». Eso sí es un no.
+        Volatile.Write(ref fuera, 0);
+        await cerrada.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.NotEqual(FaseConexion.Conectado, luis.Fase);
+    }
+
+    [Fact]
     public async Task Un_anfitrion_que_reabre_la_sala_desde_cero_avisa_al_invitado_que_iba_por_delante()
     {
         string idAna = Identidad.Nueva(), idLuis = Identidad.Nueva();
