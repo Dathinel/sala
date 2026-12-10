@@ -35,7 +35,8 @@ public sealed partial class Sala
                     if (!Limites.EsClave(suAnfitrion)) suAnfitrion = null;
                     if (suEpoca > Epoca || (suEpoca == Epoca && suAnfitrion is not null && suAnfitrion != Clave && string.CompareOrdinal(suAnfitrion, Clave) < 0))
                     {
-                        Superada?.Invoke(suEpoca, suAnfitrion ?? de);
+                        // La época la escribe quien manda: solo cuenta la de quien puede hospedar y se proclama a sí mismo.
+                        if (autor.Rol == Rol.Editar && (suAnfitrion is null || suAnfitrion == de)) Superada?.Invoke(suEpoca, de);
                         // Solo la bienvenida, sin reponer: con ella el invitado ve que esta sala quedó atrás.
                         _ = Task.Run(() => ReponerAsync(de, long.MaxValue));
                         return;

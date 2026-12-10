@@ -385,13 +385,34 @@ public sealed class HostilesTests
         ConcurrentQueue<(long, string)> superada = new();
         anf.Superada += (ep, quien) => superada.Enqueue((ep, quien));
         await using Crudo malo = await Crudo.EntrarAsync(anf);
-        string menor = new('0', 64), mayor = new('f', 64);
-        await malo.MandarAsync(new JsonObject { ["type"] = "sincronizar", ["epoca"] = 1, ["ultimoSeq"] = 0, ["anfitrion"] = mayor });
-        await malo.MandarAsync(new JsonObject { ["type"] = "sincronizar", ["epoca"] = 1, ["ultimoSeq"] = 0, ["anfitrion"] = menor });
-        await malo.MandarAsync(new JsonObject { ["type"] = "sincronizar", ["epoca"] = 2, ["ultimoSeq"] = 0, ["anfitrion"] = mayor });
-        await HastaQue(() => superada.Count == 2, que: "dos superadas");
-        Assert.Equal([(1L, menor), (2L, mayor)], superada);
+        // Solo cuenta quien se proclama a sí mismo: a igualdad de época gana la clave menor, y las claves salen al azar.
+        string yo = anf.Miembros.Single(m => m.Alias == "Malo").Clave;
+        await malo.MandarAsync(new JsonObject { ["type"] = "sincronizar", ["epoca"] = 1, ["ultimoSeq"] = 0, ["anfitrion"] = yo });
+        await malo.MandarAsync(new JsonObject { ["type"] = "sincronizar", ["epoca"] = 2, ["ultimoSeq"] = 0, ["anfitrion"] = yo });
+        await malo.MandarAsync(new JsonObject { ["type"] = "sincronizar", ["epoca"] = 3, ["ultimoSeq"] = 0 });
+        (long, string)[] esperadas = string.CompareOrdinal(yo, anf.Clave) < 0 ? [(1L, yo), (2L, yo), (3L, yo)] : [(2L, yo), (3L, yo)];
+        await HastaQue(() => superada.Count == esperadas.Length, que: "las superadas");
+        Assert.Equal(esperadas, superada);
         Assert.True(anf.EsAnfitrion);
+    }
+
+    [Theory]
+    [InlineData(Rol.Mirar, false)] // «solo mirar» no puede hospedar: su época no vale
+    [InlineData(Rol.Editar, true)] // un editor que nombra a otro: nadie responde por ese anfitrión
+    public async Task Una_epoca_mayor_de_quien_solo_mira_o_en_nombre_de_otro_no_supera_al_anfitrion(Rol rol, bool nombraAOtro)
+    {
+        await using Sala anf = await AnfitrionAsync(rol: rol);
+        ConcurrentQueue<long> superada = new();
+        anf.Superada += (ep, _) => superada.Enqueue(ep);
+        await using Crudo malo = await Crudo.EntrarAsync(anf);
+        JsonObject m = new() { ["type"] = "sincronizar", ["epoca"] = 999, ["ultimoSeq"] = 0 };
+        if (nombraAOtro) m["anfitrion"] = new string('0', 64);
+        await malo.MandarAsync(m);
+        // La bienvenida es la respuesta a ese mensaje: al llegar, el anfitrión ya lo atendió.
+        await HastaQue(() => malo.Mensajes("bienvenida").Any(), que: "la bienvenida");
+        Assert.Empty(superada);
+        Assert.True(anf.EsAnfitrion);
+        Assert.Equal(1, anf.Epoca);
     }
 
     [Fact]
