@@ -337,7 +337,11 @@ public sealed partial class Sala
         lock (_cerrojo)
         {
             long masViejo = _historial.MasViejo ?? Seq + 1;
-            bool desfasado = ultimoSeq < Seq && ultimoSeq + 1 < masViejo;
+            // Un invitado que va por delante de esta sala (el anfitrión la reabrió sin su orden, o el suplente que la tomó
+            // sabía menos): si no se le avisa, tira por repetidos los órdenes nuevos hasta alcanzar su seq viejo.
+            // long.MaxValue es «solo la bienvenida» (Superada), no un seq.
+            bool adelantado = ultimoSeq > Seq && ultimoSeq != long.MaxValue;
+            bool desfasado = adelantado || (ultimoSeq < Seq && ultimoSeq + 1 < masViejo);
             faltan = desfasado ? [] : [.. _historial.Desde(ultimoSeq).Select(o => (JsonObject)o.DeepClone())];
             bienvenida = new JsonObject { ["type"] = "bienvenida", ["epoca"] = Epoca, ["seq"] = Seq, ["reservas"] = ListaReservas() };
             PonerMiembros(bienvenida);

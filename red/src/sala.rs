@@ -114,6 +114,8 @@ impl DatosPar {
 pub(crate) struct Estado {
     anclados: HashSet<EndpointId>,
     vetados: HashSet<EndpointId>,
+    /// Vetados que ya intentaron volver: el anfitrión se entera una vez por clave, no en cada intento.
+    vetados_avisados: HashSet<EndpointId>,
     billetes: HashMap<String, BilleteVivo>,
     pendientes: HashMap<EndpointId, (oneshot::Sender<Decision>, String)>,
     pub(crate) pares: HashMap<EndpointId, Par>,
@@ -803,6 +805,19 @@ impl Sala {
         n >= MAX_FALSOS_POR_MINUTO
     }
 
+    /// Si `quien` está vetado. La primera vez que intenta volver, el anfitrión lo sabe (`intento-vetado`):
+    /// sin eso no ve nada y cree que la otra persona no lo intentó.
+    fn vetado(&self, quien: &EndpointId, hola: &Value) -> bool {
+        let mut e = self.estado.lock().unwrap();
+        if !e.vetados.contains(quien) {
+            return false;
+        }
+        if e.vetados_avisados.insert(*quien) {
+            self.evento(json!({"tipo":"intento-vetado","clave":hex::de_clave(quien),"alias":alias_de(hola)}));
+        }
+        true
+    }
+
     async fn saludo_entrante(self: Arc<Self>, conn: Connection, origen: String) {
         let quien = conn.remote_id();
         let adios = |motivo: &str, detalle: String| json!({"type":"adios","motivo":motivo,"detalle":detalle,"appVersion":self.app_version,"sala":1});
@@ -845,7 +860,7 @@ impl Sala {
                     &self.app_version,
                 ),
             ))
-        } else if self.estado.lock().unwrap().vetados.contains(&quien) {
+        } else if self.vetado(&quien, &hola) {
             Some(adios("rechazado", "Esta sala no te deja entrar.".into()))
         } else {
             None
@@ -853,12 +868,7 @@ impl Sala {
         if let Some(r) = rechazo {
             return despedir(conn, &mut envio, &r).await;
         }
-        let alias: String = marco::texto(&hola, "alias")
-            .unwrap_or("")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(40)
-            .collect();
+        let alias = alias_de(&hola);
 
         let mut espera_aprobacion = Duration::ZERO;
         let anclado = self.estado.lock().unwrap().anclados.contains(&quien);
@@ -1059,7 +1069,7 @@ impl Sala {
             marco::leer(&mut recibo, MAX_HOLA, marco::MAX_PROFUNDIDAD_PAR),
         )
         .await
-        .map_err(|_| Fallo("rechazado", "El anfitrión no respondió.".into()))?;
+        .map_err(|_| Fallo("sin-conexion", "El anfitrión no respondió.".into()))?;
         let r = match r {
             Ok(r) => r,
             Err(_) => return Err(cierre_sin_adios(&conn)),
@@ -1357,23 +1367,45 @@ impl Drop for ConexionEntrante {
     }
 }
 
+/// El alias del saludo, sin caracteres de control y de 40 como mucho.
+fn alias_de(hola: &Value) -> String {
+    marco::texto(hola, "alias")
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect()
+}
+
 fn cierre_sin_adios(conn: &Connection) -> Fallo {
+    motivo_de_cierre(conn.close_reason().as_ref())
+}
+
+/// Por qué se cortó un saludo sin `adios`. Solo es definitivo (`rechazado`, `version`) lo que el anfitrión decidió;
+/// un corte de red a mitad del saludo es `sin-conexion`, que la reconexión reintenta.
+fn motivo_de_cierre(razon: Option<&iroh::endpoint::ConnectionError>) -> Fallo {
     use iroh::endpoint::ConnectionError;
-    let (codigo, detalle) = match conn.close_reason() {
+    let (codigo, detalle) = match razon {
         Some(ConnectionError::ApplicationClosed(a))
             if a.error_code.into_inner() == u64::from(cierre::SALUDO) =>
         {
-            (
-                "version",
-                "El anfitrión cerró durante el saludo sin enviar su versión. Comprueba que ambos usan la misma versión de la app y del protocolo de Sala.",
-            )
+            // Solo un saludo que el anfitrión no entendió habla de versiones. Sus otros cierres del saludo (no le
+            // llegó a tiempo, lo canceló, o su adiós no se alcanzó a leer) no son una respuesta: se reintenta.
+            if a.reason.as_ref() == b"saludo invalido" {
+                (
+                    "version",
+                    "El anfitrión no entendió el saludo. Comprueba que ambos usan la misma versión de la app y del protocolo de Sala.",
+                )
+            } else {
+                (
+                    "sin-conexion",
+                    "La conexión con el anfitrión se cortó durante el saludo. Comprueba la red y vuelve a intentarlo.",
+                )
+            }
         }
         Some(ConnectionError::ApplicationClosed(a)) => {
             match u32::try_from(a.error_code.into_inner()).ok() {
-                Some(cierre::EXPULSADO) => (
-                    "rechazado",
-                    "El anfitrión te expulsó de la sala. Pídele una nueva invitación.",
-                ),
+                Some(cierre::EXPULSADO) => ("rechazado", "El anfitrión te expulsó de la sala."),
                 Some(cierre::MARCO) => (
                     "rechazado",
                     "El anfitrión cerró porque recibió un marco inválido. Comprueba las versiones de ambas apps.",
@@ -1388,25 +1420,21 @@ fn cierre_sin_adios(conn: &Connection) -> Fallo {
                 ),
             }
         }
-        Some(ConnectionError::TimedOut) => (
-            "rechazado",
-            "Se agotó el tiempo de conexión con el anfitrión. Comprueba la red y vuelve a intentarlo.",
-        ),
         Some(ConnectionError::VersionMismatch) => (
             "version",
             "El anfitrión usa otra versión del transporte. Actualizad ambas apps y vuelve a intentarlo.",
         ),
-        Some(ConnectionError::TransportError(_) | ConnectionError::ConnectionClosed(_)) => (
-            "rechazado",
-            "El transporte del anfitrión cerró por un error del protocolo. Comprueba las versiones de ambas apps y vuelve a intentarlo.",
+        Some(ConnectionError::TimedOut) => (
+            "sin-conexion",
+            "Se agotó el tiempo de conexión con el anfitrión. Comprueba la red y vuelve a intentarlo.",
         ),
         Some(ConnectionError::Reset) => (
-            "rechazado",
-            "El anfitrión reinició o perdió la conexión. Pide que vuelva a abrir la sala e inténtalo otra vez.",
+            "sin-conexion",
+            "El anfitrión reinició o perdió la conexión. Comprueba que sigue con la sala abierta e inténtalo otra vez.",
         ),
         _ => (
-            "rechazado",
-            "La conexión se interrumpió antes de la admisión. Comprueba la red y que ambas apps usen la misma versión.",
+            "sin-conexion",
+            "La conexión se interrumpió antes de la admisión. Comprueba la red y vuelve a intentarlo.",
         ),
     };
     Fallo(codigo, detalle.into())
@@ -1661,5 +1689,44 @@ mod pruebas {
         assert!(e.retirar(quien, "se-fue").is_some());
         // Al quitar la solicitud se suelta el emisor: quien espera se entera del cierre.
         assert!(rx.await.is_err());
+    }
+
+    #[test]
+    fn un_corte_a_mitad_del_saludo_se_reintenta_y_un_no_del_anfitrion_es_definitivo() {
+        use iroh::endpoint::{ApplicationClose, ConnectionError};
+        let cierre_de = |codigo: u32, razon: &'static [u8]| {
+            ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: VarInt::from_u32(codigo),
+                reason: razon.into(),
+            })
+        };
+        // Cortes de red: la reconexión de Sala reintenta todo lo que no sea «rechazado» ni «version».
+        for corte in [
+            Some(ConnectionError::TimedOut),
+            Some(ConnectionError::Reset),
+            Some(ConnectionError::LocallyClosed),
+            // El anfitrión no llegó a leer el saludo a tiempo, o canceló el suyo: tampoco decidió nada.
+            Some(cierre_de(cierre::SALUDO, b"sin saludo")),
+            Some(cierre_de(cierre::SALUDO, b"saludo terminado")),
+            Some(cierre_de(cierre::SALUDO, b"adios")),
+            None,
+        ] {
+            assert_eq!(
+                motivo_de_cierre(corte.as_ref()).0,
+                "sin-conexion",
+                "{corte:?}"
+            );
+        }
+        for no in [cierre::EXPULSADO, cierre::MARCO, cierre::RITMO] {
+            assert_eq!(motivo_de_cierre(Some(&cierre_de(no, b""))).0, "rechazado");
+        }
+        assert_eq!(
+            motivo_de_cierre(Some(&cierre_de(cierre::SALUDO, b"saludo invalido"))).0,
+            "version"
+        );
+        assert_eq!(
+            motivo_de_cierre(Some(&ConnectionError::VersionMismatch)).0,
+            "version"
+        );
     }
 }

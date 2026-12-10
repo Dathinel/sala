@@ -90,6 +90,8 @@ public sealed partial class Sala : IAsyncDisposable
     public event Action<long, string>? Superada;
     /// <summary>Quien pedía entrar se fue, se le pasó el tiempo o se revocó su billete antes de decidir.</summary>
     public event Action<string>? SolicitudRetirada;
+    /// <summary>Alguien a quien se expulsó intentó volver a entrar (la sala no lo deja mientras siga abierta). Una vez por clave.</summary>
+    public event Action<Solicitud>? IntentoVetado;
     public event Action<string>? Cerrada;
 
     // ---------- abrir ----------
@@ -423,6 +425,10 @@ public sealed partial class Sala : IAsyncDisposable
                     if (estaba) SolicitudRetirada?.Invoke(clave);
                     break;
                 }
+            case "intento-vetado":
+                if (Limites.Texto(ev, "clave") is { } vetado && Limites.EsClave(vetado))
+                    IntentoVetado?.Invoke(new Solicitud(vetado, Limites.Texto(ev, "alias") is { } av && Limites.EsAlias(av) ? av : "Alguien"));
+                break;
             case "entra":
                 {
                     string clave = ev.GetProperty("clave").GetString()!;
