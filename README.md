@@ -22,4 +22,4 @@ Consumidor mínimo (el mismo que la CI publica con Native AOT): `dotnet run --pr
 
 Las pruebas de C# abren dos y tres `dathinel-red` reales en el mismo equipo: 10 000 mensajes en orden, billetes gastados, revocados y de otra app, roles, cargas con rutas, ritmo, épocas viejas. La CI las corre en Windows, Linux y macOS.
 
-Licencia MIT. Terceros: [LICENCIAS.md](LICENCIAS.md).
+Licencia MIT. Si Sala se distribuye bajo la GPLv3, como parte de Rodaje o de Unicomp, lleva el mismo permiso adicional de la sección 7 para los componentes de Microsoft ([LICENSE-EXCEPTION](LICENSE-EXCEPTION)). Terceros: [LICENCIAS.md](LICENCIAS.md).
